@@ -51,7 +51,7 @@ import requests
 from bs4 import BeautifulSoup
 
 BASE_URL = "https://www.docapesca.pt/pt/estatisticas"
-CSV_PATH = Path(__file__).resolve().parent / "data" / "fish_prices.csv"
+DATA_DIR = Path(__file__).resolve().parent / "data"
 FIELDS = [
     "data", "recolhido_em", "lota_key", "lota",
     "esp", "t", "f", "nome", "especie", "calibre", "preco_medio_eur",
@@ -238,28 +238,33 @@ def collect_market(
     return rows
 
 
+def month_path(day_iso: str) -> Path:
+    return DATA_DIR / f"fish_prices_{day_iso[:7]}.csv"
+
 def upsert_rows(new_rows: list[dict]) -> int:
-    """Escreve o CSV: mantém os dias anteriores, substitui as linhas do dia
-    corrente. Escrita atómica via ficheiro temporário. Devolve o total."""
-    CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
     today = new_rows[0]["data"]
-    existing: list[dict] = []
-    if CSV_PATH.exists():
-        with CSV_PATH.open(newline="", encoding="utf-8") as fh:
-            existing = [
-                row for row in csv.DictReader(fh) if row.get("data") != today
-            ]
-    all_rows = sorted(
-        existing + new_rows,
-        key=lambda r: (r["data"], r["lota_key"], r["esp"], str(r["t"]), str(r["f"])),
-    )
-    tmp_path = CSV_PATH.with_suffix(".csv.tmp")
-    with tmp_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=FIELDS)
-        writer.writeheader()
-        writer.writerows(all_rows)
-    tmp_path.replace(CSV_PATH)
-    return len(all_rows)
+    path = month_path(today)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = []
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as fh:
+            existing = [r for r in csv.DictReader(fh) if r.get("data") != today]
+    seen, rows = set(), []
+    for r in existing + new_rows:
+        sig = tuple(str(r.get(k, "")) for k in FIELDS)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        rows.append(r)
+    rows.sort(key=lambda r: (r["data"], r["lota_key"], r["esp"],
+                             str(r["t"]), str(r["f"]), r["nome"]))
+    tmp = path.with_suffix(".csv.tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    tmp.replace(path)
+    return len(rows)
 
 
 def main() -> int:
@@ -308,7 +313,7 @@ def main() -> int:
 
     if not args.dry_run and collected:
         total = upsert_rows(collected)
-        print(f"OK     CSV atualizado: {CSV_PATH.name} ({total} linhas no total)")
+        print(f"OK     CSV atualizado: ({total} linhas no total)")
     return 1 if failures else 0
 
 
