@@ -2,15 +2,17 @@ name: Recolher preços do pescado
 
 on:
   schedule:
-    # Minutos "estranhos" (:23) para fugir ao pico de carga do GitHub às horas redondas.
-    # Três disparos como redundância, porque o GitHub pode atrasar ou saltar execuções.
+    # Minutos "estranhos" (:23) para fugir ao pico de carga do GitHub.
+    # Em UTC: no inverno só o 2.º e o 3.º passam o filtro das 21h-23h de Lisboa;
+    # no verão passam os três. A recolha é idempotente (substitui o dia de hoje).
     - cron: "23 20 * * *"
     - cron: "23 21 * * *"
     - cron: "23 22 * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write   # git push dos dados
+  actions: write    # gh workflow run (disparar o deploy)
 
 concurrency:
   group: fish-price-collection
@@ -28,31 +30,54 @@ jobs:
         id: gate
         run: |
           hour=$(TZ=Europe/Lisbon date +%-H)
-          echo "Hora em Lisboa: $hour"
-          # Lotas fecham às 20h; aceitamos qualquer hora entre as 21h e as 23h
-          # de Lisboa, para tolerar atrasos do agendador.
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || { [ "$hour" -ge 21 ] && [ "$hour" -le 23 ]; }; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+          # Lotas fecham às 20h; aceitamos 21h-23h de Lisboa (tolera atrasos
+          # do agendador sem passar da meia-noite, que mudaria o "dia de hoje").
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "Manual: a recolher."
+          elif [ "$hour" -ge 21 ] && [ "$hour" -le 23 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "${hour}h em Lisboa: a recolher."
           else
-            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "${hour}h em Lisboa: fora da janela 21h-23h, a saltar."
           fi
 
-      - name: Recolher e gerar dados
+      # continue-on-error: se uma lota falhar (o scraper sai com 1), os dados das
+      # restantes são na mesma guardados. A falha é sinalizada no último passo.
+      - name: Recolher
+        id: scrape
         if: steps.gate.outputs.run == 'true'
-        run: |
-          uv run fish_prices.py
-          uv run build_json.py
+        continue-on-error: true
+        run: uv run fish_prices.py
+
+      - name: Gerar dados do site
+        if: steps.gate.outputs.run == 'true'
+        run: uv run build_json.py
 
       - name: Guardar histórico e dados do site
+        id: commit
         if: steps.gate.outputs.run == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/fish_prices.csv site/data
+          git add data/fish_prices*.csv site/data
           if git diff --cached --quiet; then
             echo "Não existem alterações para guardar."
           else
             git commit -m "data: atualizar preços do pescado"
             git pull --rebase
             git push
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # Um push feito com o GITHUB_TOKEN não dispara outros workflows,
+      # por isso o deploy é pedido explicitamente.
+      - name: Trigger deploy
+        if: steps.commit.outputs.pushed == 'true'
+        run: gh workflow run deploy-pages.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Sinalizar falha da recolha
+        if: steps.scrape.outcome == 'failure'
+        run: |
+          echo "::error::O scraper terminou com erros (ver passo 'Recolher')."
+          exit 1
